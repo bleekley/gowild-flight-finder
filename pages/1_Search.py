@@ -310,7 +310,7 @@ def render_calendar_view(flights: list, selected_date: date, filters: dict):
                 """, unsafe_allow_html=True)
             else:
                 # Get flight count for this day
-                day_flights = get_flights_for_date(
+                day_flights, _, _ = get_flights_for_date(
                     check_date,
                     filters["destination"],
                     filters["include_international"],
@@ -374,21 +374,43 @@ def main():
     now = datetime.now(DENVER_TZ)
     st.caption(f"Current Denver Time: {now.strftime('%I:%M %p MT')}")
 
-    # View toggle
-    view_mode = st.radio(
-        "View Mode",
-        ["List View", "Calendar View"],
-        horizontal=True,
-    )
+    # View toggle and refresh controls
+    col1, col2, col3 = st.columns([2, 1, 1])
+
+    with col1:
+        view_mode = st.radio(
+            "View Mode",
+            ["List View", "Calendar View"],
+            horizontal=True,
+        )
+
+    with col3:
+        force_refresh = st.button("🔄 Refresh Data", use_container_width=True)
 
     # Fetch flights
     with st.spinner("Loading flights..."):
-        flights = get_flights_for_date(
+        flights, last_updated, data_source = get_flights_for_date(
             filters["date"],
             filters["destination"],
             filters["include_international"],
             filters["time_of_day"],
+            force_refresh=force_refresh,
         )
+
+    # Data source and last updated info
+    if last_updated:
+        update_str = last_updated.strftime("%I:%M %p MT")
+        source_color = "#28a745" if data_source in ["AeroDataBox", "Amadeus"] else "#6c757d"
+        st.markdown(f"""
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem;">
+            <span style="color: {source_color}; font-size: 0.85rem;">
+                📡 Data source: <strong>{data_source}</strong>
+            </span>
+            <span style="color: #666; font-size: 0.85rem;">
+                Last updated: <strong>{update_str}</strong>
+            </span>
+        </div>
+        """, unsafe_allow_html=True)
 
     # Results header
     st.markdown("---")

@@ -1,12 +1,12 @@
 """
-Flight data API integration for AeroDataBox (via RapidAPI).
+Flight data API integration for AeroDataBox (via RapidAPI) with Amadeus fallback.
 Includes caching and fallback to static data.
 """
 
 import streamlit as st
 import requests
 from datetime import datetime, date, time, timedelta
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Tuple
 from zoneinfo import ZoneInfo
 import random
 
@@ -19,24 +19,54 @@ DENVER_TZ = ZoneInfo("America/Denver")
 FRONTIER_IATA = "F9"
 FRONTIER_ICAO = "FFT"
 
+# Track last update times
+_last_update_times: Dict[str, datetime] = {}
+
 
 def get_api_key() -> Optional[str]:
     """Get the RapidAPI key from Streamlit secrets."""
     try:
-        return st.secrets.get("RAPIDAPI_KEY")
+        key = st.secrets.get("RAPIDAPI_KEY")
+        if key and "your" not in key.lower():
+            return key
+        return None
     except Exception:
         return None
 
 
-def get_amadeus_credentials() -> tuple[Optional[str], Optional[str]]:
+def get_amadeus_credentials() -> Tuple[Optional[str], Optional[str]]:
     """Get Amadeus API credentials from Streamlit secrets."""
     try:
-        return (
-            st.secrets.get("AMADEUS_API_KEY"),
-            st.secrets.get("AMADEUS_API_SECRET"),
-        )
+        client_id = st.secrets.get("AMADEUS_CLIENT_ID") or st.secrets.get("AMADEUS_API_KEY")
+        client_secret = st.secrets.get("AMADEUS_CLIENT_SECRET") or st.secrets.get("AMADEUS_API_SECRET")
+        if client_id and client_secret and "your" not in client_id.lower():
+            return client_id, client_secret
+        return None, None
     except Exception:
         return None, None
+
+
+@st.cache_data(ttl=3600)
+def _get_amadeus_token() -> Optional[str]:
+    """Get Amadeus OAuth token."""
+    client_id, client_secret = get_amadeus_credentials()
+    if not client_id or not client_secret:
+        return None
+
+    try:
+        response = requests.post(
+            "https://api.amadeus.com/v1/security/oauth2/token",
+            data={
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+            timeout=10,
+        )
+        response.raise_for_status()
+        return response.json().get("access_token")
+    except Exception:
+        return None
 
 
 @st.cache_data(ttl=3600)  # Cache for 1 hour
@@ -75,29 +105,31 @@ def fetch_frontier_routes_from_api(origin: str = "DEN") -> Optional[List[Dict]]:
 
         return frontier_routes if frontier_routes else None
 
-    except Exception as e:
-        st.warning(f"API unavailable: {e}")
+    except requests.exceptions.HTTPError as e:
+        if e.response.status_code == 429:
+            st.warning("API rate limit reached. Using cached/fallback data.")
+        return None
+    except Exception:
         return None
 
 
 @st.cache_data(ttl=300)  # Cache for 5 minutes
-def fetch_flight_schedule(
+def fetch_flight_schedule_aerodatabox(
     origin: str = "DEN",
     destination: Optional[str] = None,
     flight_date: Optional[date] = None,
-) -> Optional[List[Dict]]:
+) -> Tuple[Optional[List[Dict]], Optional[datetime]]:
     """
     Fetch flight schedule from AeroDataBox API.
-    Returns None if API unavailable.
+    Returns (flights, last_updated) tuple.
     """
     api_key = get_api_key()
     if not api_key or not flight_date:
-        return None
+        return None, None
 
-    # Format date for API
+    # Format date for API - use ICAO code KDEN and time range
     date_str = flight_date.strftime("%Y-%m-%d")
-
-    url = f"https://aerodatabox.p.rapidapi.com/flights/airports/iata/{origin}/{date_str}"
+    url = f"https://aerodatabox.p.rapidapi.com/flights/airports/icao/KDEN/{date_str}T00:00/{date_str}T23:59"
 
     headers = {
         "X-RapidAPI-Key": api_key,
@@ -107,13 +139,13 @@ def fetch_flight_schedule(
     params = {
         "direction": "Departure",
         "withCancelled": "false",
-        "withCodeshared": "false",
     }
 
     try:
         response = requests.get(url, headers=headers, params=params, timeout=10)
         response.raise_for_status()
         data = response.json()
+        last_updated = datetime.now(DENVER_TZ)
 
         # Filter for Frontier flights
         frontier_flights = []
@@ -122,20 +154,93 @@ def fetch_flight_schedule(
             if airline.get("iata") == FRONTIER_IATA or airline.get("icao") == FRONTIER_ICAO:
                 dest = flight.get("arrival", {}).get("airport", {}).get("iata")
                 if destination is None or dest == destination:
+                    # Parse departure time
+                    dep_time_str = flight.get("departure", {}).get("scheduledTime", {}).get("local", "")
+                    arr_time_str = flight.get("arrival", {}).get("scheduledTime", {}).get("local", "")
+
+                    # Extract just the time portion (HH:MM)
+                    dep_time = dep_time_str[11:16] if len(dep_time_str) > 16 else dep_time_str
+                    arr_time = arr_time_str[11:16] if len(arr_time_str) > 16 else arr_time_str
+
                     frontier_flights.append({
                         "flight_number": flight.get("number"),
                         "destination": dest,
-                        "departure_time": flight.get("departure", {}).get("scheduledTime", {}).get("local"),
-                        "arrival_time": flight.get("arrival", {}).get("scheduledTime", {}).get("local"),
+                        "departure_time": dep_time,
+                        "arrival_time": arr_time,
                         "status": flight.get("status"),
                         "aircraft": flight.get("aircraft", {}).get("model"),
                     })
 
-        return frontier_flights if frontier_flights else None
+        return (frontier_flights if frontier_flights else None, last_updated)
 
-    except Exception as e:
-        st.warning(f"Flight schedule API unavailable: {e}")
-        return None
+    except requests.exceptions.HTTPError as e:
+        if e.response.status_code == 429:
+            st.warning("AeroDataBox rate limit reached. Trying Amadeus...")
+        return None, None
+    except Exception:
+        return None, None
+
+
+@st.cache_data(ttl=300)  # Cache for 5 minutes
+def fetch_flight_schedule_amadeus(
+    destination: str,
+    flight_date: date,
+) -> Tuple[Optional[List[Dict]], Optional[datetime]]:
+    """
+    Fetch flight schedule from Amadeus API as fallback.
+    Returns (flights, last_updated) tuple.
+    """
+    token = _get_amadeus_token()
+    if not token:
+        return None, None
+
+    try:
+        headers = {"Authorization": f"Bearer {token}"}
+        params = {
+            "originLocationCode": "DEN",
+            "destinationLocationCode": destination,
+            "departureDate": flight_date.strftime("%Y-%m-%d"),
+            "adults": 1,
+            "includedAirlineCodes": "F9",
+            "nonStop": "true",
+            "max": 10,
+        }
+
+        response = requests.get(
+            "https://api.amadeus.com/v2/shopping/flight-offers",
+            headers=headers,
+            params=params,
+            timeout=10,
+        )
+        response.raise_for_status()
+        data = response.json()
+        last_updated = datetime.now(DENVER_TZ)
+
+        flights = []
+        for offer in data.get("data", []):
+            for itinerary in offer.get("itineraries", []):
+                for segment in itinerary.get("segments", []):
+                    if segment.get("carrierCode") == "F9":
+                        dep_time = segment.get("departure", {}).get("at", "")[11:16]
+                        arr_time = segment.get("arrival", {}).get("at", "")[11:16]
+
+                        flights.append({
+                            "flight_number": f"F9{segment.get('number', '')}",
+                            "destination": segment.get("arrival", {}).get("iataCode"),
+                            "departure_time": dep_time,
+                            "arrival_time": arr_time,
+                            "status": "Scheduled",
+                            "aircraft": segment.get("aircraft", {}).get("code"),
+                        })
+
+        return (flights if flights else None, last_updated)
+
+    except requests.exceptions.HTTPError as e:
+        if e.response.status_code == 429:
+            st.warning("Amadeus rate limit reached. Using fallback data.")
+        return None, None
+    except Exception:
+        return None, None
 
 
 def generate_simulated_flights(
@@ -228,15 +333,28 @@ def get_flights_for_date(
     destination: Optional[str] = None,
     include_international: bool = True,
     time_of_day: Optional[str] = None,
-) -> List[Dict]:
+    force_refresh: bool = False,
+) -> Tuple[List[Dict], Optional[datetime], str]:
     """
     Get flight schedule for a specific date.
-    Tries API first, falls back to simulated data.
+    Tries AeroDataBox first, then Amadeus, then falls back to simulated data.
+
+    Returns: (flights, last_updated, data_source)
     """
-    # Try API first
-    api_flights = fetch_flight_schedule("DEN", destination, flight_date)
+    last_updated = None
+    data_source = "simulated"
+
+    # Clear cache if force refresh
+    if force_refresh:
+        fetch_flight_schedule_aerodatabox.clear()
+        if destination:
+            fetch_flight_schedule_amadeus.clear()
+
+    # Try AeroDataBox first
+    api_flights, last_updated = fetch_flight_schedule_aerodatabox("DEN", destination, flight_date)
 
     if api_flights:
+        data_source = "AeroDataBox"
         # Enrich API data with route info
         for flight in api_flights:
             dest = flight["destination"]
@@ -253,9 +371,35 @@ def get_flights_for_date(
                 flight["duration_display"] = "~2h"
 
         flights = api_flights
+
     else:
-        # Fall back to simulated data
-        flights = generate_simulated_flights(flight_date, destination, include_international)
+        # Try Amadeus as fallback (only for specific destination)
+        if destination:
+            amadeus_flights, last_updated = fetch_flight_schedule_amadeus(destination, flight_date)
+            if amadeus_flights:
+                data_source = "Amadeus"
+                for flight in amadeus_flights:
+                    dest = flight["destination"]
+                    if dest in DEN_FRONTIER_ROUTES:
+                        route_info = DEN_FRONTIER_ROUTES[dest]
+                        flight["destination_name"] = get_route_display_name(dest)
+                        flight["is_international"] = route_info["is_international"]
+                        flight["duration_minutes"] = route_info["typical_duration_minutes"]
+                        flight["duration_display"] = format_duration(route_info["typical_duration_minutes"])
+                    else:
+                        flight["destination_name"] = dest
+                        flight["is_international"] = False
+                        flight["duration_minutes"] = 120
+                        flight["duration_display"] = "~2h"
+                flights = amadeus_flights
+            else:
+                # Fall back to simulated data
+                flights = generate_simulated_flights(flight_date, destination, include_international)
+                last_updated = datetime.now(DENVER_TZ)
+        else:
+            # Fall back to simulated data
+            flights = generate_simulated_flights(flight_date, destination, include_international)
+            last_updated = datetime.now(DENVER_TZ)
 
     # Filter by time of day if specified
     if time_of_day:
@@ -284,7 +428,7 @@ def get_flights_for_date(
     if not include_international:
         flights = [f for f in flights if not f.get("is_international", False)]
 
-    return flights
+    return flights, last_updated, data_source
 
 
 def get_available_destinations(include_international: bool = True) -> List[Dict]:
@@ -345,9 +489,14 @@ def check_api_status() -> Dict[str, Any]:
             pass
 
     # Check Amadeus
-    api_key, api_secret = get_amadeus_credentials()
-    if api_key and api_secret:
+    client_id, client_secret = get_amadeus_credentials()
+    if client_id and client_secret:
         status["amadeus"]["configured"] = True
-        # Would need to implement token auth check here
+        # Try to get token
+        token = _get_amadeus_token()
+        if token:
+            status["amadeus"]["working"] = True
+            if not status["aerodatabox"]["working"]:
+                status["using_fallback"] = False
 
     return status
